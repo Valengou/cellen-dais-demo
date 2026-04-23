@@ -2,17 +2,56 @@ import { DetectionResponse } from './types';
 
 const DETECT_URL = '/api/detect';
 
-/** Converts a File/Blob to base64 string (without the data: prefix). */
-export async function fileToBase64(file: File): Promise<string> {
+// Downscale long-edge before upload — model sees 576px anyway, and this keeps
+// the JSON body under Vercel's 4.5 MB serverless function limit.
+const ENCODE_LONG_EDGE = 1280;
+const JPEG_QUALITY     = 0.85;
+
+/** Loads a File as an HTMLImageElement. */
+function loadImage(file: File): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload  = () => {
-      const result = reader.result as string;
-      resolve(result.split(',')[1]);  // strip "data:...;base64,"
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload  = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+    img.src = url;
   });
+}
+
+/**
+ * Downscales the file (if needed) and returns a base64 JPEG without the
+ * data: prefix. Keeps upload small enough for Vercel's 4.5 MB body limit.
+ */
+export async function fileToBase64(file: File): Promise<string> {
+  const img = await loadImage(file);
+  const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+  const scale    = Math.min(1, ENCODE_LONG_EDGE / longEdge);
+  const w        = Math.round(img.naturalWidth  * scale);
+  const h        = Math.round(img.naturalHeight * scale);
+
+  const canvas = document.createElement('canvas');
+  canvas.width  = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D context unavailable');
+  ctx.drawImage(img, 0, 0, w, h);
+
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      b => b ? resolve(b) : reject(new Error('Encode failed')),
+      'image/jpeg',
+      JPEG_QUALITY,
+    );
+  });
+
+  const buf   = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary  = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 /**
